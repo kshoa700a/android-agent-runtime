@@ -80,14 +80,14 @@ async function state(id, expected) {
   assert.fail(`Task ${id} did not reach ${expected}`);
 }
 
-async function phone(receipt) {
+async function phone(receipt, health = {}) {
   const endpoint = new URL("/v1/devices/test/connect", url);
   endpoint.protocol = "ws:";
   const socket = new WebSocket(endpoint, {headers: {Authorization: `Bearer ${deviceToken}`}});
   const messages = [];
   socket.on("message", event => messages.push(JSON.parse(event.toString())));
   await once(socket, "open");
-  socket.send(JSON.stringify({kind: "hello", health: {sdk: 36, network: "wifi"}, receipt}));
+  socket.send(JSON.stringify({kind: "hello", health: {sdk: 36, network: "wifi", ...health}, receipt}));
   return {
     socket,
     async take() {
@@ -176,6 +176,47 @@ test("MCP update receipt reports local approval and redacts the download URL fro
     const {value: logs} = await tool("device_logs");
     assert.ok(logs.some(entry => entry.id === update.id && entry.state === "succeeded"));
     assert.ok(!JSON.stringify(logs).includes(args.url));
+  } finally {
+    connected.socket.terminate();
+  }
+});
+
+test("MCP wait observes a selector and emergency stop cancels queued work across reconnect", {timeout: 15_000}, async () => {
+  const connected = await phone(null, {waitApi: true, heartbeatMs: 180_000});
+  try {
+    assert.deepEqual(await connected.take(), {kind: "control", stopped: false});
+    const args = {selector: {text: "Search"}, timeoutMs: 4000};
+    const {value: wait} = await tool("ui_wait", {args});
+    assert.deepEqual(await connected.take(), {kind: "task", id: wait.id, action: "wait", args});
+    connected.result(wait.id, {node: {text: "Search"}});
+    await state(wait.id, "succeeded");
+
+    const {value: active} = await tool("ui_tap", {args: {point: {x: 20, y: 50}}});
+    assert.equal((await connected.take()).id, active.id);
+    const {value: queued} = await tool("ui_home", {args: {}});
+    assert.equal((await tool("device_stop")).value.control, "stopped");
+    assert.deepEqual(await connected.take(), {kind: "control", stopped: true});
+    await state(active.id, "uncertain");
+    await state(queued.id, "canceled");
+    assert.equal((await tool("ui_home", {args: {}})).value.error, "device_stopped");
+    connected.socket.terminate();
+
+    const reconnect = await phone(null, {waitApi: true});
+    try {
+      assert.deepEqual(await reconnect.take(), {kind: "control", stopped: true});
+      assert.equal((await tool("device_resume")).value.control, "enabled");
+      assert.deepEqual(await reconnect.take(), {kind: "control", stopped: false});
+      assert.equal((await tool("device_health")).value.paused, true);
+      assert.equal((await tool("device_revoke")).value.control, "revoked");
+      assert.equal((await tool("device_resume")).value.error, "rotate_device_token");
+      const endpoint = new URL("/v1/devices/test/connect", url);
+      endpoint.protocol = "ws:";
+      const revoked = new WebSocket(endpoint, {headers: {Authorization: `Bearer ${deviceToken}`}});
+      const [error] = await once(revoked, "error");
+      assert.match(error.message, /403/);
+    } finally {
+      reconnect.socket.terminate();
+    }
   } finally {
     connected.socket.terminate();
   }

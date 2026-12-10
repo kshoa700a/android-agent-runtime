@@ -3,6 +3,7 @@ package dev.androidagent.runtime;
 import static dev.androidagent.runtime.Store.json;
 
 import android.accessibilityservice.AccessibilityService;
+import android.app.ActivityManager;
 import android.content.SharedPreferences;
 import android.net.ConnectivityManager;
 import android.net.Network;
@@ -10,6 +11,8 @@ import android.net.NetworkCapabilities;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.PowerManager;
+import android.os.SystemClock;
 import android.os.UserManager;
 import android.view.accessibility.AccessibilityEvent;
 import okhttp3.OkHttpClient;
@@ -30,6 +33,9 @@ import java.util.concurrent.TimeUnit;
 public final class AgentService extends AccessibilityService {
     static AgentService instance;
     private static final Set<String> MUTATING = new HashSet<>(Arrays.asList("launch", "tap", "type", "swipe", "back", "home", "update"));
+    private static final Set<String> OBSERVATIONS = new HashSet<>(Arrays.asList("tree", "find", "wait", "screenshot"));
+    private static final int ACTIVE_HEARTBEAT_MS = 45_000;
+    private static final long MAX_SEND_QUEUE_BYTES = 512 * 1024;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ExecutorService background = Executors.newSingleThreadExecutor();
     private final OkHttpClient http = new OkHttpClient.Builder()
@@ -49,15 +55,17 @@ public final class AgentService extends AccessibilityService {
     private int configGeneration;
     private boolean executing;
     private boolean pairingRejected;
+    private boolean remoteStopped;
+    private long lastHealthAt;
     private JSONObject receipt = new JSONObject();
     private final Runnable reconnect = this::connect;
     private final Runnable heartbeat = new Runnable() {
         @Override public void run() {
-            if (online) {
+            if (online && SystemClock.elapsedRealtime() - lastHealthAt >= heartbeatInterval()) {
                 routes.routes(prefs.getString("endpoint", getString(R.string.default_worker_url)));
-                send(json("kind", "health", "health", health()));
+                publishHealth();
             }
-            main.postDelayed(this, 45_000);
+            main.postDelayed(this, ACTIVE_HEARTBEAT_MS);
         }
     };
     private final ConnectivityManager.NetworkCallback network = new ConnectivityManager.NetworkCallback() {
@@ -79,7 +87,7 @@ public final class AgentService extends AccessibilityService {
         }
         refreshConfiguration(true);
         main.removeCallbacks(heartbeat);
-        main.postDelayed(heartbeat, 45_000);
+        main.postDelayed(heartbeat, ACTIVE_HEARTBEAT_MS);
     }
 
     boolean isExecuting() { return executing; }
@@ -88,12 +96,17 @@ public final class AgentService extends AccessibilityService {
         if (!online) refreshConfiguration(false);
     }
 
+    void checkConnection() {
+        if (!online && socket == null && !pairingRejected && prefs.getBoolean("enabled", false)) reconnectAfter(0);
+    }
+
     void refreshConfiguration(boolean changed) {
         if (changed) {
             configGeneration++;
             executing = false;
             receipt = Store.parse(prefs.getString("receipt", null));
         }
+        RecoveryJob.sync(this);
         pairingRejected = false;
         if (!prefs.getBoolean("enabled", false)) routes.stop();
         retries = 0;
@@ -112,6 +125,7 @@ public final class AgentService extends AccessibilityService {
 
     private void disconnect() {
         online = false;
+        remoteStopped = false;
         connectedOrigin = "";
         if (socket != null) {
             WebSocket previous = socket;
@@ -138,6 +152,7 @@ public final class AgentService extends AccessibilityService {
                     online = true;
                     connectedOrigin = endpoint;
                     retries = 0;
+                    lastHealthAt = SystemClock.elapsedRealtime();
                     send(json("kind", "hello", "health", health(), "receipt", receipt));
                 });
             }
@@ -175,15 +190,33 @@ public final class AgentService extends AccessibilityService {
     }
 
     private void send(JSONObject frame) {
-        if (socket != null && !socket.send(frame.toString())) disconnected(socket, false);
+        send(socket, frame.toString());
+    }
+
+    private void send(WebSocket current, String message) {
+        if (current == null || current != socket) return;
+        if (current.queueSize() >= MAX_SEND_QUEUE_BYTES || !current.send(message)) disconnected(current, false);
+    }
+
+    private int heartbeatInterval() {
+        return executing ? ACTIVE_HEARTBEAT_MS : ui.unlocked() ? 90_000 : 180_000;
+    }
+
+    private void publishHealth() {
+        lastHealthAt = SystemClock.elapsedRealtime();
+        send(json("kind", "health", "health", health()));
     }
 
     private void handle(JSONObject frame) {
+        if (frame.optString("kind").equals("control")) {
+            remoteStopped = frame.optBoolean("stopped");
+            return;
+        }
         if (!frame.optString("kind").equals("task")) return;
         String id = frame.optString("id");
         String action = frame.optString("action");
         JSONObject args = frame.optJSONObject("args");
-        if (id.isEmpty() || args == null) return;
+        if (id.isEmpty() || args == null || remoteStopped || !prefs.getBoolean("enabled", false)) return;
         if (id.equals(receipt.optString("id"))) {
             if (receipt.optString("stage").equals("done")) send(receipt);
             return;
@@ -238,7 +271,8 @@ public final class AgentService extends AccessibilityService {
         executing = false;
         JSONObject completed = json("kind", "result", "id", id, "stage", "done", "state", state, "result", result);
         JSONObject stored = completed;
-        if (action.equals("screenshot") || action.equals("tree") || action.equals("find")) {
+        boolean observation = OBSERVATIONS.contains(action);
+        if (observation) {
             stored = json("kind", "result", "id", id, "stage", "done", "state", "failed",
                     "result", json("code", "observation_lost_after_restart"));
         }
@@ -250,8 +284,17 @@ public final class AgentService extends AccessibilityService {
         receipt = completed;
         if (state.equals("succeeded")) prefs.edit().putBoolean("verified_" + action, true).apply();
         if (online) {
-            send(completed);
-            send(json("kind", "health", "health", health()));
+            if (observation) {
+                WebSocket current = socket;
+                JSONObject resultFrame = completed;
+                background.execute(() -> {
+                    String message = resultFrame.toString();
+                    main.post(() -> send(current, message));
+                });
+            } else {
+                send(completed);
+            }
+            if (online) publishHealth();
         }
     }
 
@@ -263,6 +306,7 @@ public final class AgentService extends AccessibilityService {
 
     String connectionStatus() {
         if (pairingRejected) return "Pairing rejected. Check the device ID and token.";
+        if (online && remoteStopped) return "Connected. Remote control is stopped.";
         if (online) return "Connected to Cloudflare.";
         if (!prefs.getBoolean("enabled", false)) return "Pairing saved. Automatic reconnect is paused.";
         if (connections.getActiveNetwork() == null) return "Pairing saved. Waiting for Wi-Fi or mobile data.";
@@ -276,7 +320,7 @@ public final class AgentService extends AccessibilityService {
         String transport = caps == null ? "offline" : caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ? "wifi"
                 : caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) ? "cellular" : "other";
         JSONObject verified = new JSONObject();
-        for (String action : new String[]{"launch", "tree", "find", "tap", "type", "swipe", "back", "home", "screenshot"}) {
+        for (String action : new String[]{"launch", "tree", "find", "wait", "tap", "type", "swipe", "back", "home", "screenshot"}) {
             if (prefs.getBoolean("verified_" + action, false)) {
                 try { verified.put(action, true); } catch (org.json.JSONException error) { throw new AssertionError(error); }
             }
@@ -284,7 +328,12 @@ public final class AgentService extends AccessibilityService {
         return json("sdk", Build.VERSION.SDK_INT, "android", Build.VERSION.RELEASE, "brand", Build.BRAND, "model", Build.MODEL,
                 "build", Build.ID, "versionCode", UpdateInstaller.installedVersion(this), "network", transport,
                 "firstUnlock", getSystemService(UserManager.class).isUserUnlocked(), "screenOnUnlocked", ui.unlocked(),
-                "accessibilityReady", true, "screenshotApi", Build.VERSION.SDK_INT >= 30,
+                "accessibilityReady", true, "screenshotApi", Build.VERSION.SDK_INT >= 30, "waitApi", true,
+                "heartbeatMs", heartbeatInterval(),
+                "batteryExempt", getSystemService(PowerManager.class).isIgnoringBatteryOptimizations(getPackageName()),
+                "powerSave", getSystemService(PowerManager.class).isPowerSaveMode(),
+                "backgroundRestricted", Build.VERSION.SDK_INT >= 28 && getSystemService(ActivityManager.class).isBackgroundRestricted(),
+                "installSourceAllowed", getPackageManager().canRequestPackageInstalls(),
                 "installStatus", prefs.getString("install_status", "idle"), "verifiedActions", verified,
                 "connectedOrigin", connectedOrigin, "apkSignerSha256", apkSignerSha256);
     }

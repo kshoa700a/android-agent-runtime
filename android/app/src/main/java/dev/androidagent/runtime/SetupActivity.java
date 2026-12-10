@@ -9,6 +9,7 @@ import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.PowerManager;
 import android.provider.Settings;
 import android.text.InputType;
 import android.widget.Button;
@@ -31,6 +32,7 @@ public final class SetupActivity extends Activity {
     private EditText device;
     private EditText token;
     private TextView status;
+    private TextView batteryStatus;
     private TextView installStatus;
     private Button updateButton;
     private Button declineButton;
@@ -63,6 +65,7 @@ public final class SetupActivity extends Activity {
         TextView title = label(screen, "Android Agent Runtime");
         title.setTextSize(28);
         status = label(screen, "");
+        batteryStatus = label(screen, "");
         button(screen, "Open pairing file", this::openPairingFile);
         LinearLayout manual = new LinearLayout(this);
         manual.setOrientation(LinearLayout.VERTICAL);
@@ -76,7 +79,14 @@ public final class SetupActivity extends Activity {
         button(manual, "Save pairing and connect", this::pair);
         button(screen, "Open Accessibility settings", () -> startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)));
         resumeButton = button(screen, "Resume connection", this::resumePairing);
-        disconnectButton = button(screen, "Disconnect", this::disconnect);
+        disconnectButton = button(screen, "Stop remote control", this::disconnect);
+        button(screen, "Open battery settings", () -> {
+            try {
+                startActivity(new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
+            } catch (ActivityNotFoundException error) {
+                startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + getPackageName())));
+            }
+        });
         installStatus = label(screen, "");
         updateButton = button(screen, "Review APK update", this::reviewUpdate);
         declineButton = button(screen, "Decline update", () -> {
@@ -91,6 +101,7 @@ public final class SetupActivity extends Activity {
     @Override protected void onResume() {
         super.onResume();
         UpdateInstaller.recover(this);
+        RecoveryJob.sync(this);
         main.removeCallbacks(refresh);
         main.post(refresh);
     }
@@ -231,12 +242,14 @@ public final class SetupActivity extends Activity {
 
     private void resumePairing() {
         prefs.edit().putBoolean("enabled", true).apply();
+        RecoveryJob.sync(this);
         if (AgentService.instance != null) AgentService.instance.refreshConfiguration(false);
         renderStatus();
     }
 
     private void disconnect() {
         prefs.edit().putBoolean("enabled", false).apply();
+        RecoveryJob.sync(this);
         if (AgentService.instance != null) AgentService.instance.refreshConfiguration(false);
         renderStatus();
     }
@@ -244,6 +257,8 @@ public final class SetupActivity extends Activity {
     private void renderStatus() {
         boolean saved = !prefs.getString("token", "").isEmpty();
         boolean enabled = prefs.getBoolean("enabled", false);
+        boolean exempt = getSystemService(PowerManager.class).isIgnoringBatteryOptimizations(getPackageName());
+        batteryStatus.setText(exempt ? "Battery optimization exemption enabled." : "Android may delay background reconnect while idle.");
         resumeButton.setVisibility(saved && !enabled ? android.view.View.VISIBLE : android.view.View.GONE);
         disconnectButton.setVisibility(saved && enabled ? android.view.View.VISIBLE : android.view.View.GONE);
         token.setHint(saved ? "Saved on this phone. Leave blank to keep it." : "Paste the device token");

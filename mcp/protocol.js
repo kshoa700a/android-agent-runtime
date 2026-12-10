@@ -16,6 +16,7 @@ export const commands = {
   launch: z.object({package: app}).strict(),
   tree: empty,
   find: z.object({selector}).strict(),
+  wait: z.object({selector, timeoutMs: z.number().int().min(250).max(15_000).default(5000)}).strict(),
   tap: z.object({
     selector: selector.optional(),
     point: point.optional(),

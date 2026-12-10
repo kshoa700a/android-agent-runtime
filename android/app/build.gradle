@@ -3,7 +3,7 @@ plugins {
 }
 
 def releaseKeystore = providers.environmentVariable('ANDROID_RELEASE_KEYSTORE')
-def releaseVersion = providers.environmentVariable('ANDROID_RELEASE_VERSION_CODE').orElse('3')
+def releaseVersion = providers.environmentVariable('ANDROID_RELEASE_VERSION_CODE').orElse('5')
 
 android {
     namespace 'dev.androidagent.runtime'

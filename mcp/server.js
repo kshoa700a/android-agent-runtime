@@ -68,10 +68,22 @@ server.registerTool("task_cancel", {
   return content(data, !ok);
 });
 
+for (const [operation, description] of Object.entries({
+  stop: "Stop remote device actions and cancel queued work.",
+  resume: "Resume remote actions. Uncertain tasks still require reconciliation.",
+  revoke: "Revoke the current pairing and close its connection. Rotate the device token before resuming.",
+})) {
+  server.registerTool(`device_${operation}`, {description, inputSchema: {device: deviceId}}, async ({device}) => {
+    const {data, ok} = await call(device, operation, "POST");
+    return content(data, !ok);
+  });
+}
+
 const descriptions = {
   launch: "Launch an installed app by package and verify its focused window.",
   tree: "Read the current accessibility tree. Password fields are redacted.",
   find: "Find matching nodes by exact resource ID, text or content description.",
+  wait: "Wait for an exact selector and return the observed matching element.",
   tap: "Tap a unique selector or point. Supply expect to verify a UI postcondition.",
   type: "Replace the focused editor contents with Unicode text and read back the result.",
   swipe: "Swipe within the active screen.",

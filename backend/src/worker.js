@@ -6,6 +6,8 @@ const QUEUE_MS = 120_000;
 const RUN_MS = 45_000;
 const RESULT_MS = 15 * 60_000;
 const MUTATING = new Set(["launch", "tap", "type", "swipe", "back", "home", "update"]);
+const encoder = new TextEncoder();
+const hash = value => crypto.subtle.digest("SHA-256", encoder.encode(value));
 const reply = (value, status = 200) => Response.json(value, {
   status,
   headers: { "Cache-Control": "no-store" },
@@ -14,10 +16,7 @@ const reply = (value, status = 200) => Response.json(value, {
 async function authorized(request, secret) {
   const header = request.headers.get("Authorization") ?? "";
   if (typeof secret !== "string" || secret.length < 32 || !header.startsWith("Bearer ")) return false;
-  const encoder = new TextEncoder();
-  const hashes = await Promise.all([header.slice(7), secret].map(
-    value => crypto.subtle.digest("SHA-256", encoder.encode(value)),
-  ));
+  const hashes = await Promise.all([header.slice(7), secret].map(hash));
   return crypto.subtle.timingSafeEqual(...hashes);
 }
 
@@ -83,6 +82,11 @@ export default {
     }
     if (request.method === "GET" && tail === "health" && !task) return reply(await queue.health());
     if (request.method === "GET" && tail === "logs" && !task) return reply(await queue.logs());
+    if (request.method === "POST" && !task && ["stop", "resume", "revoke"].includes(tail)) {
+      const fingerprint = tail === "stop" ? null : Array.from(new Uint8Array(await hash(devices[id]))).join(",");
+      const result = await queue.control(tail, fingerprint);
+      return reply(result, result.error ? 409 : 200);
+    }
     if (request.method === "POST" && tail === "tasks" && !task) {
       let body;
       try {
@@ -115,6 +119,7 @@ export class DeviceQueue extends DurableObject {
       deadline INTEGER NOT NULL, updated INTEGER NOT NULL, result TEXT
     );
     CREATE TABLE IF NOT EXISTS device_health (id INTEGER PRIMARY KEY CHECK(id=1), body TEXT, seen INTEGER);
+    CREATE TABLE IF NOT EXISTS device_control (id INTEGER PRIMARY KEY CHECK(id=1), revoked_token TEXT);
     CREATE INDEX IF NOT EXISTS tasks_state ON tasks(state, seq);`);
     this.ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
   }
@@ -125,13 +130,41 @@ export class DeviceQueue extends DurableObject {
 
   health() {
     const record = this.row("SELECT body, seen FROM device_health WHERE id=1");
-    const online = Boolean(this.socket()) && Boolean(record && Date.now() - record.seen < 90_000);
+    const device = record ? JSON.parse(record.body) : null;
+    const interval = Number.isInteger(device?.heartbeatMs) ? Math.max(45_000, Math.min(180_000, device.heartbeatMs)) : 45_000;
+    const online = Boolean(this.socket()) && Boolean(record && Date.now() - record.seen < 2 * interval);
+    const control = this.row("SELECT revoked_token FROM device_control WHERE id=1");
     return {
       online,
       lastSeen: record?.seen ?? null,
-      device: record ? JSON.parse(record.body) : null,
+      device,
+      control: control?.revoked_token ? "revoked" : control ? "stopped" : "enabled",
       paused: Boolean(this.row("SELECT 1 FROM tasks WHERE state='uncertain'")),
     };
+  }
+
+  async control(operation, fingerprint) {
+    const current = this.row("SELECT revoked_token FROM device_control WHERE id=1");
+    if (operation === "resume") {
+      if (current?.revoked_token === fingerprint) return {error: "rotate_device_token"};
+      this.sql.exec("DELETE FROM device_control WHERE id=1");
+    } else {
+      const revoked = operation === "revoke" ? fingerprint : current?.revoked_token ?? null;
+      this.sql.exec("INSERT OR REPLACE INTO device_control VALUES (1, ?)", revoked);
+      this.sql.exec("UPDATE tasks SET state='canceled', updated=?, args='{}' WHERE state='queued'", Date.now());
+      const running = this.row("SELECT * FROM tasks WHERE state='running'");
+      if (running) this.interrupted(running, "operator_stopped");
+      if (revoked) {
+        for (const ws of this.ctx.getWebSockets()) {
+          ws.serializeAttachment({ready: false});
+          ws.close(1008, "pairing revoked");
+        }
+      }
+    }
+    const ws = this.socket();
+    if (ws) this.sendControl(ws);
+    await this.pump();
+    return this.health();
   }
 
   logs() {
@@ -151,6 +184,7 @@ export class DeviceQueue extends DurableObject {
       }
       return {error: "task_id_conflict"};
     }
+    if (this.row("SELECT 1 FROM device_control WHERE id=1")) return {error: "device_stopped"};
     const {count} = this.row("SELECT count(*) AS count FROM tasks WHERE state IN ('queued','running')");
     if (count >= MAX_PENDING) return {error: "queue_full"};
     const now = Date.now();
@@ -194,8 +228,17 @@ export class DeviceQueue extends DurableObject {
     return this.ctx.getWebSockets().find(ws => ws.readyState === WebSocket.OPEN && ws.deserializeAttachment()?.ready);
   }
 
+  sendControl(ws) {
+    const stopped = Boolean(this.row("SELECT 1 FROM device_control WHERE id=1"));
+    try { ws.send(JSON.stringify({kind: "control", stopped})); }
+    catch { ws.close(1012, "control delivery failed"); }
+  }
+
   fetch(request) {
     if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") return reply({error: "upgrade_required"}, 426);
+    if (this.row("SELECT revoked_token FROM device_control WHERE id=1")?.revoked_token) {
+      return reply({error: "pairing_revoked"}, 403);
+    }
     for (const old of this.ctx.getWebSockets()) {
       old.serializeAttachment({ready: false});
       old.close(1000, "reconnected");
@@ -230,6 +273,7 @@ export class DeviceQueue extends DurableObject {
         if (earlier) this.acceptResult(earlier, frame.receipt);
       }
       ws.serializeAttachment({ready: true});
+      if (frame.health?.waitApi === true) this.sendControl(ws);
     } else if (ws.deserializeAttachment()?.ready && frame.kind === "health") {
       this.saveHealth(frame.health);
     } else if (ws.deserializeAttachment()?.ready && frame.kind === "result") {
@@ -277,10 +321,10 @@ export class DeviceQueue extends DurableObject {
       running = null;
     }
     const ws = this.socket();
-    if (!running && ws) {
+    if (!running && ws && !this.row("SELECT 1 FROM device_control WHERE id=1")) {
       const paused = this.row("SELECT 1 FROM tasks WHERE state='uncertain'");
       const next = this.row(paused
-        ? "SELECT * FROM tasks WHERE state='queued' AND action IN ('tree','find','screenshot') ORDER BY seq LIMIT 1"
+        ? "SELECT * FROM tasks WHERE state='queued' AND action IN ('tree','find','screenshot','wait') ORDER BY seq LIMIT 1"
         : "SELECT * FROM tasks WHERE state='queued' ORDER BY seq LIMIT 1");
       if (next && Object.hasOwn(commands, next.action)) {
         this.sql.exec("UPDATE tasks SET state='running', deadline=?, updated=? WHERE id=?", now + RUN_MS, now, next.id);

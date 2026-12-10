@@ -9,6 +9,7 @@ import android.content.Intent;
 import android.graphics.Bitmap;
 import android.graphics.Path;
 import android.graphics.Rect;
+import android.net.ConnectivityManager;
 import android.os.Build;
 import android.os.Handler;
 import android.os.PowerManager;
@@ -60,6 +61,10 @@ final class DeviceUi {
     }
 
     void run(String action, JSONObject args, Result result) {
+        if (action.equals("wait")) {
+            waitForNode(args.optJSONObject("selector"), SystemClock.uptimeMillis() + args.optInt("timeoutMs"), result);
+            return;
+        }
         if (!unlocked()) {
             failure(result, "screen_locked_or_off");
             return;
@@ -113,6 +118,24 @@ final class DeviceUi {
             default:
                 failure(result, "unsupported_action");
         }
+    }
+
+    private void waitForNode(JSONObject selector, long deadline, Result result) {
+        if (!unlocked()) {
+            failure(result, "screen_locked_or_off");
+            return;
+        }
+        AccessibilityNodeInfo root = activeRoot();
+        if (root != null) {
+            for (Node node : scan(root).nodes) {
+                if (matches(node.info, selector)) {
+                    result.finish("succeeded", json("node", describe(node), "package", root.getPackageName().toString()));
+                    return;
+                }
+            }
+        }
+        if (SystemClock.uptimeMillis() >= deadline) failure(result, "condition_not_observed");
+        else main.postDelayed(() -> waitForNode(selector, deadline, result), 400);
     }
 
     boolean verify(String action, JSONObject args) {
@@ -260,6 +283,13 @@ final class DeviceUi {
             return;
         }
         lastScreenshot = now;
+        PowerManager power = service.getSystemService(PowerManager.class);
+        boolean constrained = power.isPowerSaveMode()
+                || service.getSystemService(ConnectivityManager.class).getRestrictBackgroundStatus()
+                        == ConnectivityManager.RESTRICT_BACKGROUND_STATUS_ENABLED
+                || (Build.VERSION.SDK_INT >= 29 && power.getCurrentThermalStatus() >= PowerManager.THERMAL_STATUS_MODERATE);
+        int maxDimension = constrained ? 720 : 960;
+        int quality = constrained ? 58 : 65;
         service.takeScreenshot(Display.DEFAULT_DISPLAY, background, new AccessibilityService.TakeScreenshotCallback() {
             @Override public void onSuccess(AccessibilityService.ScreenshotResult capture) {
                 try (android.hardware.HardwareBuffer buffer = capture.getHardwareBuffer()) {
@@ -276,11 +306,11 @@ final class DeviceUi {
                     }
                     Bitmap scaled = source;
                     try {
-                        float ratio = Math.min(1f, 960f / Math.max(source.getWidth(), source.getHeight()));
+                        float ratio = Math.min(1f, (float) maxDimension / Math.max(source.getWidth(), source.getHeight()));
                         scaled = Bitmap.createScaledBitmap(source, Math.max(1, Math.round(source.getWidth() * ratio)),
                                 Math.max(1, Math.round(source.getHeight() * ratio)), true);
                         ByteArrayOutputStream bytes = new ByteArrayOutputStream();
-                        if (!scaled.compress(Bitmap.CompressFormat.JPEG, 65, bytes) || bytes.size() > 215_000) {
+                        if (!scaled.compress(Bitmap.CompressFormat.JPEG, quality, bytes) || bytes.size() > 215_000) {
                             failure(result, "capture_too_large");
                             return;
                         }
