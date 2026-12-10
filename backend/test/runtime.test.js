@@ -24,6 +24,7 @@ before(async () => {
     "node_modules/wrangler/bin/wrangler.js", "dev", "--local", "--port", "0",
     "--config", "backend/wrangler.jsonc", "--persist-to", root,
     "--var", `AGENT_TOKEN:${agentToken}`, "--var", `DEVICE_TOKENS:${JSON.stringify({test: deviceToken})}`,
+    "--var", "DEVICE_ROUTE_ORIGINS:https://test-fallback.example,https://invalid.example/api,http://insecure.example",
   ], {env: {...process.env, WRANGLER_SEND_METRICS: "false"}, stdio: ["ignore", "pipe", "pipe"]});
   url = await new Promise((resolve, reject) => {
     let output = "";
@@ -151,4 +152,11 @@ test("MCP to Worker enforces credentials, serializes actions and reconciles reco
   noReceipt.result(future.id, {verification: "postcondition_observed"});
   await state(future.id, "succeeded");
   noReceipt.socket.close();
+});
+
+test("route directory publishes eligible HTTPS origins without credentials", async () => {
+  const response = await fetch(new URL("/.well-known/android-agent-runtime.json", url));
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get("cache-control"), "no-store");
+  assert.deepEqual(await response.json(), {version: 1, origins: ["https://test-fallback.example"]});
 });

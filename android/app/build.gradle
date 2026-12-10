@@ -3,7 +3,7 @@ plugins {
 }
 
 def releaseKeystore = providers.environmentVariable('ANDROID_RELEASE_KEYSTORE')
-def releaseVersion = providers.environmentVariable('ANDROID_RELEASE_VERSION_CODE').orElse('1')
+def releaseVersion = providers.environmentVariable('ANDROID_RELEASE_VERSION_CODE').orElse('2')
 
 android {
     namespace 'dev.androidagent.runtime'
@@ -40,4 +40,6 @@ android {
 
 dependencies {
     implementation 'com.squareup.okhttp3:okhttp:4.12.0'
+    testImplementation 'junit:junit:4.13.2'
+    testImplementation 'org.json:json:20250107'
 }

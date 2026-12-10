@@ -54,3 +54,22 @@ Call `device_health` for the enrolled device ID. UI tools enqueue commands and r
 Use a long-lived application signing key held by the owner. In the GitHub environment `android-signing`, set `ANDROID_KEYSTORE_B64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS` and `ANDROID_KEY_PASSWORD` as secrets. Keep a secure offline backup of the key. Run **Sign Android APK** on the default branch with a strictly increasing version code. The verified build artifact contains the APK and `update.json`. The initial release installation must use this same key for later in-place updates. A debug APK uses a different key and is useful for the connection smoke test.
 
 Host the signed APK at an HTTPS download URL reachable by the phone. Use `device_update` with the URL, SHA-256 digest and version code from `update.json`. A successful task means the request reached the app and awaits local approval. Open the app and review the update. Enable Android's **Install unknown apps** permission for this app if prompted, then return and approve the update. Android Agent Runtime verifies the digest, application ID, version and signing certificate before opening Android's own install confirmation. After approval, check `device_health` for the new version and reconnect. Signing credentials stay in GitHub Actions secrets and the owner's backup.
+
+## Pairing without typing
+
+The APK has the project’s current Worker origin built in. Generate a private pairing file for each enrolled device using its own credentials.
+
+```sh
+mkdir -p .pairing-private
+node --env-file=.env.pairing android/pairing-file.mjs .pairing-private/phone-1.pairing.json
+```
+
+Transfer the file privately to that phone. In the app, tap **Open pairing file**, choose it and confirm. A pairing file has credentials for one device, so keep it out of GitHub and delete transferred copies after use. The app keeps the pairing in its own private storage and resumes the connection automatically. Existing installations keep their saved device ID, credential and origin during a compatible in-place update.
+
+## Move the Worker route
+
+Keep the paired HTTPS origin active as the bootstrap address. It can route traffic to another Worker while retaining the same device queue and authorization. The bootstrap Worker can also publish public alternate HTTPS origins through `DEVICE_ROUTE_ORIGINS` (comma-separated, up to three). The app reads `/.well-known/android-agent-runtime.json` from the paired origin without credentials or HTTP redirects. It tries the advertised origins on the next connection and keeps the original origin as a fallback. The last accepted route list is cached for up to seven days. A current WebSocket is left open while the app refreshes the list.
+
+Before changing the destination, point each advertised address to the same authenticated runtime and Durable Object queues, and test it with a separate device ID. Publish the new address through the old bootstrap before removing any routing. Keep the bootstrap reachable for phones that were offline during migration. Choose the backup host and its domain before relying on failover if the bootstrap itself may become unreachable. A fresh install reaches the built-in origin first.
+
+For the existing debug installs, check that a proposed update matches the original APK signer. A standard Android install or update prompts the owner for any confirmation Android requires. The runtime can queue the update through MCP and verify the new health after approval. A differently signed release cannot update the existing debug install in place.

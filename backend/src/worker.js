@@ -48,6 +48,19 @@ export default {
   async fetch(request, env) {
     const { pathname, searchParams } = new URL(request.url);
     if (pathname === "/healthz" && request.method === "GET") return reply({ok: true});
+    if (pathname === "/.well-known/android-agent-runtime.json" && request.method === "GET") {
+      const origins = new Set();
+      for (const value of (env.DEVICE_ROUTE_ORIGINS ?? "").split(",").slice(0, 3)) {
+        try {
+          const url = new URL(value.trim());
+          if (url.protocol === "https:" && !url.username && !url.password
+              && url.pathname === "/" && !url.search && !url.hash) origins.add(url.origin);
+        } catch {
+          // A bad entry leaves the paired origin available on the phone.
+        }
+      }
+      return reply({version: 1, origins: [...origins]});
+    }
     const [, api, name, id, tail, task, extra] = pathname.split("/");
     if (api !== "v1" || name !== "devices" || !deviceId.safeParse(id).success || extra !== undefined) {
       return reply({error: "not_found"}, 404);

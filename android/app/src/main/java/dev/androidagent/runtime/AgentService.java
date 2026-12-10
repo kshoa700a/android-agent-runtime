@@ -38,6 +38,9 @@ public final class AgentService extends AccessibilityService {
 
     private SharedPreferences prefs;
     private DeviceUi ui;
+    private RouteDirectory routes;
+    private String connectedOrigin = "";
+    private String apkSignerSha256 = "";
     private WebSocket socket;
     private ConnectivityManager connections;
     private boolean online;
@@ -50,7 +53,10 @@ public final class AgentService extends AccessibilityService {
     private final Runnable reconnect = this::connect;
     private final Runnable heartbeat = new Runnable() {
         @Override public void run() {
-            if (online) send(json("kind", "health", "health", health()));
+            if (online) {
+                routes.routes(prefs.getString("endpoint", getString(R.string.default_worker_url)));
+                send(json("kind", "health", "health", health()));
+            }
             main.postDelayed(this, 45_000);
         }
     };
@@ -63,6 +69,8 @@ public final class AgentService extends AccessibilityService {
         instance = this;
         prefs = Store.config(this);
         ui = new DeviceUi(this, main, background);
+        apkSignerSha256 = UpdateInstaller.signingFingerprint(this);
+        routes = new RouteDirectory(prefs, main, http);
         connections = getSystemService(ConnectivityManager.class);
         if (!networkRegistered) {
             connections.registerDefaultNetworkCallback(network);
@@ -75,6 +83,10 @@ public final class AgentService extends AccessibilityService {
 
     boolean isExecuting() { return executing; }
 
+    void retryIfDisconnected() {
+        if (!online) refreshConfiguration(false);
+    }
+
     void refreshConfiguration(boolean changed) {
         if (changed) {
             configGeneration++;
@@ -82,6 +94,7 @@ public final class AgentService extends AccessibilityService {
             receipt = Store.parse(prefs.getString("receipt", null));
         }
         pairingRejected = false;
+        if (!prefs.getBoolean("enabled", false)) routes.stop();
         retries = 0;
         reconnectAfter(0);
     }
@@ -98,6 +111,7 @@ public final class AgentService extends AccessibilityService {
 
     private void disconnect() {
         online = false;
+        connectedOrigin = "";
         if (socket != null) {
             WebSocket previous = socket;
             socket = null;
@@ -107,10 +121,12 @@ public final class AgentService extends AccessibilityService {
 
     private void connect() {
         if (!prefs.getBoolean("enabled", false) || pairingRejected || connections.getActiveNetwork() == null) return;
-        String endpoint = prefs.getString("endpoint", "");
+        String anchor = RouteDirectory.httpsOrigin(prefs.getString("endpoint", getString(R.string.default_worker_url)));
         String id = prefs.getString("device", "");
         String token = prefs.getString("token", "");
-        if (endpoint.isEmpty() || id.isEmpty() || token.isEmpty()) return;
+        if (anchor.isEmpty() || id.isEmpty() || token.isEmpty()) return;
+        var candidates = routes.routes(anchor);
+        String endpoint = candidates.get(retries % candidates.size());
         Request request = new Request.Builder().url(endpoint + "/v1/devices/" + id + "/connect")
                 .header("Authorization", "Bearer " + token).build();
         socket = http.newWebSocket(request, new WebSocketListener() {
@@ -119,6 +135,7 @@ public final class AgentService extends AccessibilityService {
                     if (socket != current) return;
                     if (!executing) recoverReceipt();
                     online = true;
+                    connectedOrigin = endpoint;
                     retries = 0;
                     send(json("kind", "hello", "health", health(), "receipt", receipt));
                 });
@@ -267,7 +284,8 @@ public final class AgentService extends AccessibilityService {
                 "build", Build.ID, "versionCode", UpdateInstaller.installedVersion(this), "network", transport,
                 "firstUnlock", getSystemService(UserManager.class).isUserUnlocked(), "screenOnUnlocked", ui.unlocked(),
                 "accessibilityReady", true, "screenshotApi", Build.VERSION.SDK_INT >= 30,
-                "installStatus", prefs.getString("install_status", "idle"), "verifiedActions", verified);
+                "installStatus", prefs.getString("install_status", "idle"), "verifiedActions", verified,
+                "connectedOrigin", connectedOrigin, "apkSignerSha256", apkSignerSha256);
     }
 
     @Override public void onAccessibilityEvent(AccessibilityEvent event) {}
@@ -276,6 +294,7 @@ public final class AgentService extends AccessibilityService {
     @Override public void onDestroy() {
         if (instance == this) instance = null;
         if (networkRegistered) connections.unregisterNetworkCallback(network);
+        if (routes != null) routes.stop();
         main.removeCallbacksAndMessages(null);
         disconnect();
         background.shutdown();

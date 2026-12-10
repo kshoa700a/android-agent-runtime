@@ -18,9 +18,13 @@ import android.widget.TextView;
 import android.widget.Toast;
 import org.json.JSONObject;
 
-import java.net.URI;
+import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
 
 public final class SetupActivity extends Activity {
+    private static final int IMPORT_PAIRING = 100;
+    private static final int MAX_PAIRING_BYTES = 4096;
     private SharedPreferences prefs;
     private EditText endpoint;
     private EditText device;
@@ -29,6 +33,8 @@ public final class SetupActivity extends Activity {
     private TextView installStatus;
     private Button updateButton;
     private Button declineButton;
+    private Button resumeButton;
+    private Button disconnectButton;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final Runnable refresh = new Runnable() {
         @Override public void run() {
@@ -56,12 +62,20 @@ public final class SetupActivity extends Activity {
         TextView title = label(screen, "Android Agent Runtime");
         title.setTextSize(28);
         status = label(screen, "");
-        endpoint = field(screen, "Cloudflare Worker HTTPS URL", prefs.getString("endpoint", getString(R.string.default_worker_url)), InputType.TYPE_TEXT_VARIATION_URI);
-        device = field(screen, "Device ID", prefs.getString("device", ""), InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
-        token = field(screen, "Device token", "", InputType.TYPE_TEXT_VARIATION_PASSWORD);
-        button(screen, "Save pairing and connect", this::pair);
+        button(screen, "Open pairing file", this::openPairingFile);
+        LinearLayout manual = new LinearLayout(this);
+        manual.setOrientation(LinearLayout.VERTICAL);
+        manual.setVisibility(android.view.View.GONE);
+        button(screen, "Manual pairing", () -> manual.setVisibility(
+                manual.getVisibility() == android.view.View.VISIBLE ? android.view.View.GONE : android.view.View.VISIBLE));
+        screen.addView(manual);
+        endpoint = field(manual, "Worker HTTPS origin", prefs.getString("endpoint", getString(R.string.default_worker_url)), InputType.TYPE_TEXT_VARIATION_URI);
+        device = field(manual, "Device ID", prefs.getString("device", ""), InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        token = field(manual, "Device token", "", InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        button(manual, "Save pairing and connect", this::pair);
         button(screen, "Open Accessibility settings", () -> startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)));
-        button(screen, "Disconnect", this::disconnect);
+        resumeButton = button(screen, "Resume connection", this::resumePairing);
+        disconnectButton = button(screen, "Disconnect", this::disconnect);
         installStatus = label(screen, "");
         updateButton = button(screen, "Review APK update", this::reviewUpdate);
         declineButton = button(screen, "Decline update", () -> {
@@ -113,46 +127,103 @@ public final class SetupActivity extends Activity {
         return button;
     }
 
+    private void openPairingFile() {
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
+                .setType("application/json");
+        startActivityForResult(intent, IMPORT_PAIRING);
+    }
+
+    @Override protected void onActivityResult(int request, int result, Intent data) {
+        super.onActivityResult(request, result, data);
+        if (request != IMPORT_PAIRING || result != RESULT_OK || data == null || data.getData() == null) return;
+        Uri uri = data.getData();
+        new Thread(() -> {
+            try (InputStream source = getContentResolver().openInputStream(uri);
+                 ByteArrayOutputStream output = new ByteArrayOutputStream()) {
+                if (source == null) throw new IllegalArgumentException();
+                byte[] chunk = new byte[1024];
+                for (int size; (size = source.read(chunk)) != -1;) {
+                    if (output.size() + size > MAX_PAIRING_BYTES) throw new IllegalArgumentException();
+                    output.write(chunk, 0, size);
+                }
+                PairingProfile profile = PairingProfile.parse(new String(output.toByteArray(), StandardCharsets.UTF_8));
+                runOnUiThread(() -> confirmImport(profile.deviceId(), profile.token()));
+            } catch (Exception ignored) {
+                runOnUiThread(() -> {
+                    if (!isFinishing() && !isDestroyed()) {
+                        Toast.makeText(this, "Could not open this pairing file.", Toast.LENGTH_LONG).show();
+                    }
+                });
+            }
+        }, "read-pairing-file").start();
+    }
+
+    private void confirmImport(String id, String credential) {
+        if (isFinishing() || isDestroyed()) return;
+        String origin = getString(R.string.default_worker_url);
+        String previous = prefs.getString("device", "");
+        String message = previous.isEmpty() || previous.equals(id)
+                ? "Connect " + id + " to " + origin + "?"
+                : "Replace the saved pairing for " + previous + " with " + id + "?";
+        new AlertDialog.Builder(this).setTitle("Pair this phone").setMessage(message)
+                .setNegativeButton("Cancel", null)
+                .setPositiveButton("Pair", (dialog, button) -> savePairing(origin, id, credential)).show();
+    }
+
     private void pair() {
-        String url = endpoint.getText().toString().trim().replaceFirst("/+$", "");
+        String url = RouteDirectory.httpsOrigin(endpoint.getText().toString());
         String id = device.getText().toString().trim();
         String proposed = token.getText().toString().trim();
         String previous = prefs.getString("token", "");
         if (proposed.isEmpty()) proposed = previous;
-        try {
-            URI uri = new URI(url);
-            if (!"https".equals(uri.getScheme()) || uri.getHost() == null || uri.getUserInfo() != null
-                    || uri.getQuery() != null || uri.getFragment() != null || !uri.getPath().isEmpty()) {
-                throw new IllegalArgumentException();
-            }
-        } catch (Exception error) {
+        if (url.isEmpty()) {
             endpoint.setError("Enter the HTTPS Worker origin");
             return;
         }
-        if (!id.matches("[a-z0-9][a-z0-9-]{0,47}")) {
+        if (!PairingProfile.validDevice(id)) {
             device.setError("Use lowercase letters, digits and hyphens");
             return;
         }
-        if (!proposed.matches("[!-~]{32,250}")) {
+        if (!PairingProfile.validToken(proposed)) {
             token.setError("Enter the device token");
             return;
         }
+        if (!previous.isEmpty() && !url.equals(prefs.getString("endpoint", "")) && token.getText().length() == 0) {
+            token.setError("Enter the token again to authorize this new origin, or use the pairing file.");
+            return;
+        }
+        savePairing(url, id, proposed);
+    }
+
+    private void savePairing(String url, String id, String credential) {
         boolean changed = !url.equals(prefs.getString("endpoint", "")) || !id.equals(prefs.getString("device", ""))
-                || !proposed.equals(previous);
+                || !credential.equals(prefs.getString("token", ""));
         if (changed && AgentService.instance != null && AgentService.instance.isExecuting()) {
             Toast.makeText(this, "Wait for the current task to complete before changing pairing.", Toast.LENGTH_LONG).show();
             return;
         }
-        var edit = prefs.edit().putString("endpoint", url).putString("device", id).putString("token", proposed)
+        boolean wasEnabled = prefs.getBoolean("enabled", false);
+        var edit = prefs.edit().putString("endpoint", url).putString("device", id).putString("token", credential)
                 .putBoolean("enabled", true);
         if (changed) edit.remove("receipt").remove("update");
         if (!edit.commit()) {
             Toast.makeText(this, "Could not save pairing.", Toast.LENGTH_LONG).show();
             return;
         }
+        endpoint.setText(url);
+        device.setText(id);
         token.setText("");
-        if (AgentService.instance != null) AgentService.instance.refreshConfiguration(changed);
+        if (AgentService.instance != null) {
+            if (changed || !wasEnabled) AgentService.instance.refreshConfiguration(changed);
+            else AgentService.instance.retryIfDisconnected();
+        }
         Toast.makeText(this, "Pairing saved. Automatic reconnect is enabled.", Toast.LENGTH_SHORT).show();
+        renderStatus();
+    }
+
+    private void resumePairing() {
+        prefs.edit().putBoolean("enabled", true).apply();
+        if (AgentService.instance != null) AgentService.instance.refreshConfiguration(false);
         renderStatus();
     }
 
@@ -164,9 +235,12 @@ public final class SetupActivity extends Activity {
 
     private void renderStatus() {
         boolean saved = !prefs.getString("token", "").isEmpty();
+        boolean enabled = prefs.getBoolean("enabled", false);
+        resumeButton.setVisibility(saved && !enabled ? android.view.View.VISIBLE : android.view.View.GONE);
+        disconnectButton.setVisibility(saved && enabled ? android.view.View.VISIBLE : android.view.View.GONE);
         token.setHint(saved ? "Saved on this phone. Leave blank to keep it." : "Paste the device token");
         if (!saved) {
-            status.setText("Save pairing to enroll this phone.");
+            status.setText("Open your pairing file to connect this phone.");
         } else if (!prefs.getBoolean("enabled", false)) {
             status.setText("Pairing saved. Automatic reconnect is paused.");
         } else if (AgentService.instance == null) {

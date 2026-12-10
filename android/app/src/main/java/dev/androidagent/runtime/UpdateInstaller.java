@@ -43,6 +43,26 @@ final class UpdateInstaller {
         return Build.VERSION.SDK_INT >= 28 ? info.getLongVersionCode() : info.versionCode;
     }
 
+    static String signingFingerprint(Context context) {
+        int flags = Build.VERSION.SDK_INT >= 28 ? PackageManager.GET_SIGNING_CERTIFICATES : PackageManager.GET_SIGNATURES;
+        try {
+            PackageInfo installed = context.getPackageManager().getPackageInfo(context.getPackageName(), flags);
+            Signature[] values = signers(installed);
+            if (values == null || values.length != 1) return "";
+            return hex(MessageDigest.getInstance("SHA-256").digest(values[0].toByteArray()));
+        } catch (Exception ignored) {
+            return "";
+        }
+    }
+
+    private static String hex(byte[] bytes) {
+        StringBuilder value = new StringBuilder(bytes.length * 2);
+        for (byte part : bytes) {
+            value.append(Character.forDigit((part & 0xff) >>> 4, 16)).append(Character.forDigit(part & 15, 16));
+        }
+        return value.toString();
+    }
+
     private static Signature[] signers(PackageInfo info) {
         if (Build.VERSION.SDK_INT >= 28) return info.signingInfo == null ? null : info.signingInfo.getApkContentsSigners();
         return info.signatures;
@@ -112,9 +132,7 @@ final class UpdateInstaller {
                 transfer(source, output, digest);
             }
         }
-        StringBuilder sha = new StringBuilder(64);
-        for (byte part : digest.digest()) sha.append(Character.forDigit((part & 0xff) >>> 4, 16)).append(Character.forDigit(part & 15, 16));
-        return sha.toString().equals(update.optString("sha256"));
+        return hex(digest.digest()).equals(update.optString("sha256"));
     }
 
     private static void transfer(InputStream source, OutputStream target, MessageDigest digest) throws IOException {
