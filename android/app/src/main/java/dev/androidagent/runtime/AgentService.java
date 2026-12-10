@@ -246,7 +246,10 @@ public final class AgentService extends AccessibilityService {
     String connectionStatus() {
         if (pairingRejected) return "Pairing rejected. Check the device ID and token.";
         if (online) return "Connected to Cloudflare.";
-        return prefs.getBoolean("enabled", false) ? "Connecting to Cloudflare…" : "Disconnected.";
+        if (!prefs.getBoolean("enabled", false)) return "Pairing saved. Automatic reconnect is paused.";
+        if (connections.getActiveNetwork() == null) return "Pairing saved. Waiting for Wi-Fi or mobile data.";
+        if (retries > 0) return "Pairing saved. Retrying connection to Cloudflare…";
+        return "Pairing saved. Connecting to Cloudflare…";
     }
 
     private JSONObject health() {

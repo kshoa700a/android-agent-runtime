@@ -1,3 +1,4 @@
 <resources>
+    <string name="default_worker_url" translatable="false">https://android-agent-runtime.kshoa700a.workers.dev</string>
     <string name="accessibility_description">Lets your authenticated agent inspect and interact with the unlocked screen. Turn off the Accessibility service or tap Disconnect in the app to stop remote access.</string>
 </resources>

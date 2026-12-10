@@ -56,9 +56,9 @@ public final class SetupActivity extends Activity {
         TextView title = label(screen, "Android Agent Runtime");
         title.setTextSize(28);
         status = label(screen, "");
-        endpoint = field(screen, "Cloudflare Worker HTTPS URL", prefs.getString("endpoint", ""), InputType.TYPE_TEXT_VARIATION_URI);
+        endpoint = field(screen, "Cloudflare Worker HTTPS URL", prefs.getString("endpoint", getString(R.string.default_worker_url)), InputType.TYPE_TEXT_VARIATION_URI);
         device = field(screen, "Device ID", prefs.getString("device", ""), InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
-        token = field(screen, "Device token (leave blank to keep saved token)", "", InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        token = field(screen, "Device token", "", InputType.TYPE_TEXT_VARIATION_PASSWORD);
         button(screen, "Save pairing and connect", this::pair);
         button(screen, "Open Accessibility settings", () -> startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)));
         button(screen, "Disconnect", this::disconnect);
@@ -68,6 +68,7 @@ public final class SetupActivity extends Activity {
             prefs.edit().remove("update").putString("install_status", "declined").apply();
             renderStatus();
         });
+        renderStatus();
     }
 
     @Override protected void onResume() {
@@ -151,6 +152,7 @@ public final class SetupActivity extends Activity {
         }
         token.setText("");
         if (AgentService.instance != null) AgentService.instance.refreshConfiguration(changed);
+        Toast.makeText(this, "Pairing saved. Automatic reconnect is enabled.", Toast.LENGTH_SHORT).show();
         renderStatus();
     }
 
@@ -161,9 +163,17 @@ public final class SetupActivity extends Activity {
     }
 
     private void renderStatus() {
-        status.setText(AgentService.instance == null
-                ? "Enable Android Agent Runtime in Accessibility settings to connect."
-                : AgentService.instance.connectionStatus());
+        boolean saved = !prefs.getString("token", "").isEmpty();
+        token.setHint(saved ? "Saved on this phone. Leave blank to keep it." : "Paste the device token");
+        if (!saved) {
+            status.setText("Save pairing to enroll this phone.");
+        } else if (!prefs.getBoolean("enabled", false)) {
+            status.setText("Pairing saved. Automatic reconnect is paused.");
+        } else if (AgentService.instance == null) {
+            status.setText("Pairing saved. Enable Android Agent Runtime in Accessibility settings to connect.");
+        } else {
+            status.setText(AgentService.instance.connectionStatus());
+        }
         JSONObject update = Store.parse(prefs.getString("update", null));
         String state = prefs.getString("install_status", "idle");
         if (update.optLong("versionCode") > 0 && update.optLong("versionCode") <= UpdateInstaller.installedVersion(this)) {
