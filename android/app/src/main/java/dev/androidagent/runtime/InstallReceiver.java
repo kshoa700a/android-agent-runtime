@@ -16,13 +16,22 @@ public final class InstallReceiver extends BroadcastReceiver {
             UpdateInstaller.confirmation = Build.VERSION.SDK_INT >= 33
                     ? intent.getParcelableExtra(Intent.EXTRA_INTENT, Intent.class)
                     : intent.getParcelableExtra(Intent.EXTRA_INTENT);
-            UpdateInstaller.status(context, "android_confirmation_required");
+            UpdateInstaller.status(context, UpdateInstaller.confirmation == null
+                    ? "android_confirmation_unavailable" : "android_confirmation_required");
             return;
         }
         UpdateInstaller.confirmation = null;
         var prefs = Store.config(context).edit().remove("install_session");
         if (status == PackageInstaller.STATUS_SUCCESS) prefs.remove("update").putString("install_status", "installed");
-        else prefs.putString("install_status", "installation_declined_or_failed");
+        else prefs.putString("install_status", switch (status) {
+            case PackageInstaller.STATUS_FAILURE_ABORTED -> "android_install_aborted";
+            case PackageInstaller.STATUS_FAILURE_BLOCKED -> "android_install_blocked";
+            case PackageInstaller.STATUS_FAILURE_CONFLICT -> "android_install_conflict";
+            case PackageInstaller.STATUS_FAILURE_INCOMPATIBLE -> "android_install_incompatible";
+            case PackageInstaller.STATUS_FAILURE_INVALID -> "android_install_invalid";
+            case PackageInstaller.STATUS_FAILURE_STORAGE -> "android_install_storage_failed";
+            default -> "android_install_failed";
+        });
         prefs.apply();
     }
 }

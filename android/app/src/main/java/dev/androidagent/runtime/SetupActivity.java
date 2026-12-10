@@ -2,6 +2,7 @@ package dev.androidagent.runtime;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.ActivityNotFoundException;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.net.Uri;
@@ -79,7 +80,9 @@ public final class SetupActivity extends Activity {
         installStatus = label(screen, "");
         updateButton = button(screen, "Review APK update", this::reviewUpdate);
         declineButton = button(screen, "Decline update", () -> {
-            prefs.edit().remove("update").putString("install_status", "declined").apply();
+            if (!UpdateInstaller.isPreparing() && UpdateInstaller.clearSession(this, "declined")) {
+                prefs.edit().remove("update").apply();
+            }
             renderStatus();
         });
         renderStatus();
@@ -87,6 +90,7 @@ public final class SetupActivity extends Activity {
 
     @Override protected void onResume() {
         super.onResume();
+        UpdateInstaller.recover(this);
         main.removeCallbacks(refresh);
         main.post(refresh);
     }
@@ -202,6 +206,10 @@ public final class SetupActivity extends Activity {
             Toast.makeText(this, "Wait for the current task to complete before changing pairing.", Toast.LENGTH_LONG).show();
             return;
         }
+        if (changed && (UpdateInstaller.isPreparing() || !UpdateInstaller.clearSession(this, "idle"))) {
+            Toast.makeText(this, "Wait for the APK update or resolve its install session before changing pairing.", Toast.LENGTH_LONG).show();
+            return;
+        }
         boolean wasEnabled = prefs.getBoolean("enabled", false);
         var edit = prefs.edit().putString("endpoint", url).putString("device", id).putString("token", credential)
                 .putBoolean("enabled", true);
@@ -248,27 +256,27 @@ public final class SetupActivity extends Activity {
         } else {
             status.setText(AgentService.instance.connectionStatus());
         }
-        JSONObject update = Store.parse(prefs.getString("update", null));
         String state = prefs.getString("install_status", "idle");
-        if (update.optLong("versionCode") > 0 && update.optLong("versionCode") <= UpdateInstaller.installedVersion(this)) {
-            prefs.edit().remove("update").putString("install_status", "installed").apply();
-            state = "installed";
-        }
         installStatus.setText(state.equals("idle") ? "" : "APK update · " + state.replace('_', ' '));
         boolean pending = prefs.contains("update");
         boolean confirmation = UpdateInstaller.confirmation != null;
-        boolean installing = state.equals("downloading") || state.equals("waiting_for_android");
+        boolean installing = UpdateInstaller.isPreparing() || state.equals("waiting_for_android");
         updateButton.setVisibility(pending || confirmation ? android.view.View.VISIBLE : android.view.View.GONE);
         updateButton.setText(confirmation ? "Open Android install confirmation" : "Review APK update");
         updateButton.setEnabled(confirmation || !installing);
-        declineButton.setVisibility(pending && !confirmation && !installing ? android.view.View.VISIBLE : android.view.View.GONE);
+        declineButton.setVisibility(pending && !confirmation && !UpdateInstaller.isPreparing()
+                ? android.view.View.VISIBLE : android.view.View.GONE);
     }
 
     private void reviewUpdate() {
         if (UpdateInstaller.confirmation != null) {
-            Intent confirmation = UpdateInstaller.confirmation;
-            UpdateInstaller.confirmation = null;
-            startActivity(confirmation);
+            try {
+                startActivity(UpdateInstaller.confirmation);
+            } catch (ActivityNotFoundException | SecurityException error) {
+                UpdateInstaller.confirmation = null;
+                UpdateInstaller.status(this, "android_confirmation_unavailable");
+                renderStatus();
+            }
             return;
         }
         JSONObject update = Store.parse(prefs.getString("update", null));
@@ -280,7 +288,12 @@ public final class SetupActivity extends Activity {
                 .setNegativeButton("Back", null)
                 .setPositiveButton("Continue", (dialog, button) -> {
                     if (!getPackageManager().canRequestPackageInstalls()) {
-                        startActivity(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:" + getPackageName())));
+                        UpdateInstaller.status(this, "install_source_permission_required");
+                        try {
+                            startActivity(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:" + getPackageName())));
+                        } catch (ActivityNotFoundException | SecurityException error) {
+                            UpdateInstaller.status(this, "install_source_settings_unavailable");
+                        }
                     } else {
                         UpdateInstaller.request(this, update);
                         renderStatus();

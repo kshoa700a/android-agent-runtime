@@ -14,6 +14,7 @@ import okhttp3.Response;
 import org.json.JSONObject;
 
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -27,6 +28,7 @@ import java.util.concurrent.TimeUnit;
 final class UpdateInstaller {
     static final long MAX_APK_BYTES = 70L * 1024 * 1024;
     static Intent confirmation;
+    private static volatile boolean preparing;
     private static final ExecutorService WORKER = Executors.newSingleThreadExecutor();
     private static final OkHttpClient HTTP = new OkHttpClient.Builder()
             .followSslRedirects(false).callTimeout(120, TimeUnit.SECONDS).build();
@@ -70,55 +72,114 @@ final class UpdateInstaller {
 
     static void request(Context context, JSONObject update) {
         Context app = context.getApplicationContext();
-        Store.config(app).edit().putString("install_status", "downloading").apply();
+        var prefs = Store.config(app);
+        if (preparing || confirmation != null || !update.toString().equals(prefs.getString("update", null))) return;
+        if (!clearSession(app, "downloading")) return;
+        preparing = true;
         WORKER.execute(() -> run(app, update));
     }
 
+    static boolean clearSession(Context context, String state) {
+        var prefs = Store.config(context);
+        int sessionId = prefs.getInt("install_session", -1);
+        if (sessionId != -1) {
+            PackageInstaller installer = context.getPackageManager().getPackageInstaller();
+            try {
+                if (installer.getSessionInfo(sessionId) != null) installer.abandonSession(sessionId);
+            } catch (RuntimeException error) {
+                status(context, "session_cleanup_failed");
+                return false;
+            }
+        }
+        confirmation = null;
+        if (prefs.edit().remove("install_session").putString("install_status", state).commit()) return true;
+        status(context, "update_state_save_failed");
+        return false;
+    }
+
+    static void recover(Context context) {
+        var prefs = Store.config(context);
+        if (prefs.contains("update")) {
+            long version = Store.parse(prefs.getString("update", null)).optLong("versionCode");
+            if (version > 0 && version <= installedVersion(context)) {
+                prefs.edit().remove("update").remove("install_session").putString("install_status", "installed").apply();
+                confirmation = null;
+                return;
+            }
+        }
+        String state = prefs.getString("install_status", "idle");
+        if (state.equals("downloading") && !preparing) status(context, "download_interrupted");
+        if (state.equals("android_confirmation_required") && confirmation == null) {
+            status(context, "android_confirmation_interrupted");
+        }
+        if (state.equals("waiting_for_android") && !preparing) {
+            int session = prefs.getInt("install_session", -1);
+            if (context.getPackageManager().getPackageInstaller().getSessionInfo(session) == null) {
+                status(context, "android_session_interrupted");
+            }
+        }
+    }
+
+    static boolean isPreparing() { return preparing; }
+
     private static void run(Context context, JSONObject update) {
-        PackageInstaller installer = context.getPackageManager().getPackageInstaller();
+        PackageInstaller installer = null;
         int sessionId = -1;
+        boolean committed = false;
         File apk = null;
+        String failure = "update_cache_failed";
         try {
             apk = File.createTempFile("agent-update-", ".apk", context.getCacheDir());
             if (update.optLong("versionCode") <= installedVersion(context)) {
                 status(context, "version_not_newer");
                 return;
             }
+            failure = "apk_download_failed";
             if (!download(update, apk)) {
                 status(context, "download_or_digest_failed");
                 return;
             }
+            failure = "apk_validation_failed";
             if (!validArchive(context, apk, update.optLong("versionCode"))) {
                 status(context, "package_version_or_signature_mismatch");
                 return;
             }
+            failure = "android_session_create_failed";
+            installer = context.getPackageManager().getPackageInstaller();
             PackageInstaller.SessionParams params = new PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL);
             params.setAppPackageName(context.getPackageName());
             params.setSize(apk.length());
             if (Build.VERSION.SDK_INT >= 31) params.setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_REQUIRED);
             sessionId = installer.createSession(params);
-            try (PackageInstaller.Session session = installer.openSession(sessionId);
-                 InputStream source = new java.io.FileInputStream(apk);
-                 OutputStream target = session.openWrite("base.apk", 0, apk.length())) {
-                transfer(source, target, null);
-                session.fsync(target);
+            failure = "android_session_write_failed";
+            if (!Store.config(context).edit().putInt("install_session", sessionId).commit()) {
+                throw new IOException("Could not save install session");
             }
             try (PackageInstaller.Session session = installer.openSession(sessionId)) {
+                try (InputStream source = new FileInputStream(apk);
+                     OutputStream target = session.openWrite("base.apk", 0, apk.length())) {
+                    transfer(source, target, null);
+                    session.fsync(target);
+                }
+                failure = "android_session_commit_failed";
                 Intent intent = new Intent(context, InstallReceiver.class);
                 PendingIntent pending = PendingIntent.getBroadcast(context, sessionId, intent,
                         PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_MUTABLE);
-                Store.config(context).edit().putInt("install_session", sessionId)
-                        .putString("install_status", "waiting_for_android").commit();
+                if (!Store.config(context).edit().putInt("install_session", sessionId)
+                        .putString("install_status", "waiting_for_android").commit()) {
+                    throw new IOException("Could not save install session");
+                }
                 session.commit(pending.getIntentSender());
+                committed = true;
             }
-            sessionId = -1;
         } catch (Exception error) {
-            status(context, "installation_preparation_failed");
+            if (!committed) status(context, failure);
         } finally {
-            if (sessionId != -1) {
+            if (sessionId != -1 && !committed) {
                 try { installer.abandonSession(sessionId); } catch (RuntimeException ignored) {}
             }
             if (apk != null) apk.delete();
+            preparing = false;
         }
     }
 

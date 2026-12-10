@@ -160,3 +160,23 @@ test("route directory publishes eligible HTTPS origins without credentials", asy
   assert.equal(response.headers.get("cache-control"), "no-store");
   assert.deepEqual(await response.json(), {version: 1, origins: ["https://test-fallback.example"]});
 });
+
+test("MCP update receipt reports local approval and redacts the download URL from logs", {timeout: 10_000}, async () => {
+  const connected = await phone();
+  try {
+    const args = {url: "https://downloads.example/private/runtime.apk", sha256: "a".repeat(64), versionCode: 3};
+    const {value: update} = await tool("device_update", {args});
+    const command = await connected.take();
+    assert.equal(command.id, update.id);
+    assert.equal(command.action, "update");
+    assert.deepEqual(command.args, args);
+    connected.result(update.id, {code: "awaiting_local_approval"});
+    assert.deepEqual((await state(update.id, "succeeded")).result, {code: "awaiting_local_approval"});
+
+    const {value: logs} = await tool("device_logs");
+    assert.ok(logs.some(entry => entry.id === update.id && entry.state === "succeeded"));
+    assert.ok(!JSON.stringify(logs).includes(args.url));
+  } finally {
+    connected.socket.terminate();
+  }
+});

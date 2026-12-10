@@ -68,6 +68,7 @@ public final class AgentService extends AccessibilityService {
     @Override protected void onServiceConnected() {
         instance = this;
         prefs = Store.config(this);
+        UpdateInstaller.recover(this);
         ui = new DeviceUi(this, main, background);
         apkSignerSha256 = UpdateInstaller.signingFingerprint(this);
         routes = new RouteDirectory(prefs, main, http);

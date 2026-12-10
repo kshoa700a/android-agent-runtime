@@ -44,16 +44,28 @@ Call `device_health` for the enrolled device ID. UI tools enqueue commands and r
 
 ## First phone validation
 
-1. Install the APK with `adb install -r <apk>`. Open Android Agent Runtime, enter the HTTPS origin, device ID and device token. Tap **Save pairing and connect**. The token field clears after saving. Your token stays in the app’s private storage and a blank field keeps the saved value. Open Accessibility settings and enable Android Agent Runtime. Pairing and automatic reconnect persist across app restarts. **Disconnect** pauses reconnect until you tap **Save pairing and connect** again.
+1. Install the APK with `adb install -r <apk>`. Open Android Agent Runtime and import the device's private pairing file. The APK already has the Worker origin. Open Accessibility settings and enable Android Agent Runtime. Pairing and automatic reconnect persist across app restarts. **Disconnect** pauses reconnect until you tap **Resume connection**.
 2. Start on mobile data or Wi-Fi separate from the laptop. Keep the screen on and unlocked. Check that `device_health` reports online, the correct transport and device build. Launch a harmless app, inspect its tree, locate and tap a selector, replace text in a supported editor with a Unicode sample, and request a screenshot. Android accessibility screenshots require Android 11+ and follow Android's protected-window restrictions. A screenshot can contain personal information from the visible screen.
 3. Switch Wi-Fi to mobile data and back. Disconnect both networks while an action is in flight, reconnect, and check its receipt and actual state before retrying. Check cancel behavior on a queued task. Reboot and record separately whether the socket, first unlock, Accessibility readiness and capture recover. Run an additional screen-off test for reconnect and health.
 4. Start with the existing phone, then cover Android 14, 15, 16 and 17 QPR2 across available physical Pixel, Samsung and Xiaomi/HyperOS devices. Record the device model, exact OS build, network, battery policy and each action actually verified. Older releases are capability-gated. Accessibility text replacement is the baseline. An optional same-APK input method could use the focused editor’s input connection for editors that reject text replacement. It would require the owner to enable and select the keyboard. Evaluate that path on a first-phone editor that fails the baseline.
+
+| Physical test target | Coverage to collect |
+| --- | --- |
+| Realme RMX3381, Android 13 | Same-signature MCP update with Android confirmation, pairing retained, reboot and first unlock |
+| Samsung, Android 14 | Fresh pairing, Accessibility enablement, UI actions, screen lock and update approval |
+| Xiaomi/HyperOS, Android 15 | Default battery policy, screen-off reconnect, full network interruption and recovery |
+| Pixel, Android 16 | Wi-Fi and cellular handoff, screenshot and UI verification, in-place update |
+| Pixel, Android 17 QPR2 | Pairing, in-place update, first unlock, capability and screenshot checks |
+
+Record the available phone's actual version if it differs from the target. Peak milestone coverage requires a successful install through Android's confirmation, followed by health on the expected newer version with Accessibility ready and a successful observation tool on the original pairing.
 
 ## Signed updates
 
 Use a long-lived application signing key held by the owner. In the GitHub environment `android-signing`, set `ANDROID_KEYSTORE_B64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS` and `ANDROID_KEY_PASSWORD` as secrets. Keep a secure offline backup of the key. Run **Sign Android APK** on the default branch with a strictly increasing version code. The verified build artifact contains the APK and `update.json`. The initial release installation must use this same key for later in-place updates. A debug APK uses a different key and is useful for the connection smoke test.
 
 Host the signed APK at an HTTPS download URL reachable by the phone. Use `device_update` with the URL, SHA-256 digest and version code from `update.json`. A successful task means the request reached the app and awaits local approval. Open the app and review the update. Enable Android's **Install unknown apps** permission for this app if prompted, then return and approve the update. Android Agent Runtime verifies the digest, application ID, version and signing certificate before opening Android's own install confirmation. After approval, check `device_health` for the new version and reconnect. Signing credentials stay in GitHub Actions secrets and the owner's backup.
+
+Use `device_health` to distinguish APK download or verification failures from Android session and confirmation failures. Health reports fixed status codes without the download URL or Android exception text. If a download or confirmation was interrupted, reopen the app and review the pending update again. If the link expired, decline the pending request and send a new one with a valid link.
 
 ## Pairing without typing
 
