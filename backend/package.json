@@ -1,0 +1,13 @@
+{
+  "name": "@android-agent-runtime/backend",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy"
+  },
+  "devDependencies": {
+    "wrangler": "4.172.1",
+    "ws": "^8.23.1"
+  }
+}

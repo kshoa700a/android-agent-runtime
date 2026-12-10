@@ -1,0 +1,8 @@
+{
+  "name": "android-agent-runtime",
+  "private": true,
+  "type": "module",
+  "workspaces": ["backend", "mcp"],
+  "engines": {"node": ">=22"},
+  "scripts": {"check": "node --check backend/src/worker.js && node --check mcp/server.js", "test": "node --test backend/test/*.test.js"}
+}

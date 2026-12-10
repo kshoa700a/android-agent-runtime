@@ -1,0 +1,64 @@
+name: Sign Android APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      version_code:
+        description: Android versionCode greater than the previously distributed build
+        type: number
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  signed-apk:
+    # Signing credentials are exposed only to the release job on the default branch.
+    if: github.ref_name == github.event.repository.default_branch
+    environment: android-signing
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: gradle/actions/setup-gradle@v4
+      - run: sdkmanager 'platforms;android-36' 'build-tools;36.0.0'
+      - working-directory: android
+        run: ./gradlew :app:testDebugUnitTest :app:lintDebug
+      - name: Build and verify signed APK
+        working-directory: android
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          ANDROID_RELEASE_STORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_RELEASE_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_RELEASE_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          ANDROID_RELEASE_VERSION_CODE: ${{ inputs.version_code }}
+        run: |
+          set -euo pipefail
+          umask 077
+          : "${KEYSTORE_B64:?Set ANDROID_KEYSTORE_B64 in the android-signing environment}"
+          : "${ANDROID_RELEASE_STORE_PASSWORD:?Set ANDROID_KEYSTORE_PASSWORD}"
+          : "${ANDROID_RELEASE_KEY_ALIAS:?Set ANDROID_KEY_ALIAS}"
+          : "${ANDROID_RELEASE_KEY_PASSWORD:?Set ANDROID_KEY_PASSWORD}"
+          [[ "$ANDROID_RELEASE_VERSION_CODE" =~ ^[1-9][0-9]{0,9}$ ]]
+          (( ANDROID_RELEASE_VERSION_CODE <= 2100000000 ))
+          export ANDROID_RELEASE_KEYSTORE
+          ANDROID_RELEASE_KEYSTORE="$(mktemp "$RUNNER_TEMP/runtime-keystore.XXXXXXXX")"
+          trap 'rm -f "$ANDROID_RELEASE_KEYSTORE"' EXIT
+          printf '%s' "$KEYSTORE_B64" | base64 --decode > "$ANDROID_RELEASE_KEYSTORE"
+          unset KEYSTORE_B64
+          ./gradlew --no-daemon :app:assembleRelease
+          apk=app/build/outputs/apk/release/app-release.apk
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs "$apk"
+          mkdir -p dist
+          cp "$apk" dist/android-agent-runtime.apk
+          digest="$(sha256sum "$apk" | cut -d ' ' -f 1)"
+          jq -n --arg sha256 "$digest" --argjson versionCode "$ANDROID_RELEASE_VERSION_CODE" \
+            '{sha256: $sha256, versionCode: $versionCode}' > dist/update.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-agent-runtime-${{ inputs.version_code }}
+          path: android/dist/
+          if-no-files-found: error

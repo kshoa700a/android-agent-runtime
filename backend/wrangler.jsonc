@@ -1,0 +1,17 @@
+{
+  "$schema": "../node_modules/wrangler/config-schema.json",
+  "name": "android-agent-runtime",
+  "main": "src/worker.js",
+  "compatibility_date": "2026-12-10",
+  "workers_dev": true,
+  "preview_urls": false,
+  "observability": {
+    "enabled": true,
+    "logs": { "enabled": true, "invocation_logs": false },
+    "traces": { "enabled": false }
+  },
+  "durable_objects": {
+    "bindings": [{ "name": "DEVICES", "class_name": "DeviceQueue" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["DeviceQueue"] }]
+}

@@ -1,0 +1,43 @@
+plugins {
+    id 'com.android.application'
+}
+
+def releaseKeystore = providers.environmentVariable('ANDROID_RELEASE_KEYSTORE')
+def releaseVersion = providers.environmentVariable('ANDROID_RELEASE_VERSION_CODE').orElse('1')
+
+android {
+    namespace 'dev.androidagent.runtime'
+    compileSdk 36
+
+    defaultConfig {
+        applicationId 'dev.androidagent.runtime'
+        minSdk 26
+        targetSdk 36
+        versionCode releaseVersion.get().toInteger()
+        versionName "0.1.${versionCode}"
+    }
+
+    signingConfigs {
+        release {
+            if (releaseKeystore.isPresent()) {
+                storeFile file(releaseKeystore.get())
+                storePassword providers.environmentVariable('ANDROID_RELEASE_STORE_PASSWORD').get()
+                keyAlias providers.environmentVariable('ANDROID_RELEASE_KEY_ALIAS').get()
+                keyPassword providers.environmentVariable('ANDROID_RELEASE_KEY_PASSWORD').get()
+            }
+        }
+    }
+    buildTypes {
+        release {
+            if (releaseKeystore.isPresent()) signingConfig signingConfigs.release
+        }
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+
+dependencies {
+    implementation 'com.squareup.okhttp3:okhttp:4.12.0'
+}
