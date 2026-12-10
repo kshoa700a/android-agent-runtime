@@ -24,7 +24,10 @@ jobs:
           distribution: temurin
           java-version: 21
       - uses: gradle/actions/setup-gradle@v4
-      - run: sdkmanager 'platforms;android-36' 'build-tools;36.0.0'
+      - uses: android-actions/setup-android@v3
+        with:
+          cmdline-tools-version: '13114758'
+          packages: platforms;android-36 build-tools;36.0.0
       - working-directory: android
         run: ./gradlew :app:testDebugUnitTest :app:lintDebug
       - name: Build and verify signed APK
